@@ -212,7 +212,7 @@ async def metadata():
             "auto-reply detection, intent-transition handler, graceful exit. "
             "All 4 contexts used for every message. Atomic context versioning."
         ),
-        "contact_email": os.environ.get("CONTACT_EMAIL", "devanshu@example.com"),
+        "contact_email": os.environ.get("CONTACT_EMAIL", "devanshu2006i@gmail.com"),
         "version": "2.0.0",
         "submitted_at": _now_iso(),
     }
