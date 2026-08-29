@@ -11,6 +11,8 @@ import os
 import re
 import time
 from typing import Any
+from dotenv import load_dotenv
+load_dotenv()
 
 
 # ---------------------------------------------------------------------------
@@ -24,9 +26,9 @@ def _call_llm(prompt: str, system: str = "", max_retries: int = 1) -> str:
     judge's 15-second per-endpoint timeout. On 429/rate-limit errors we raise
     immediately so the caller can use its pre-built fallback message fast.
     """
-    provider = os.environ.get("LLM_PROVIDER", "gemini").lower()
-    api_key = os.environ.get("LLM_API_KEY", "")
-    model = os.environ.get("LLM_MODEL", "")
+    provider = os.getenv("LLM_PROVIDER", "gemini").lower()
+    api_key = os.getenv("LLM_API_KEY", "")
+    model = os.getenv("LLM_MODEL", "")
 
     for attempt in range(max_retries + 1):
         try:

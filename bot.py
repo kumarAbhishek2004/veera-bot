@@ -32,6 +32,7 @@ from typing import Any, Optional
 try:
     from dotenv import load_dotenv
     load_dotenv()
+    print("Loaded environment variables from .env file",os.getenv('LLM_API_KEY'))
 except ImportError:
     pass  # python-dotenv not installed; use env vars directly
 
