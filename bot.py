@@ -1,42 +1,31 @@
 """
 bot.py — Vera Bot: FastAPI HTTP Server
 =======================================
-Implements all 5 required endpoints for the magicpin AI Challenge judge harness.
+Implements all required endpoints for the magicpin AI Challenge judge harness.
 
 Endpoints:
   POST /v1/context   — receive context pushes (category, merchant, customer, trigger)
-  POST /v1/tick      — periodic wake-up; bot decides what to send proactively
+  POST /v1/tick      — periodic wake-up; composes proactive actions in parallel
   POST /v1/reply     — receive merchant/customer reply; respond synchronously
   GET  /v1/healthz   — liveness probe
   GET  /v1/metadata  — bot identity
-
-Run:
-  uvicorn bot:app --host 0.0.0.0 --port 8080
-
-Config via environment variables:
-  LLM_PROVIDER   = gemini | openai | anthropic | deepseek | groq | openrouter
-  LLM_API_KEY    = your API key
-  LLM_MODEL      = (optional) specific model name
-  TEAM_NAME      = your team name
-  CONTACT_EMAIL  = your email
+  POST /v1/teardown  — wipe in-memory state
 """
 
+import logging
 import os
 import time
-import uuid
-import logging
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from typing import Any, Optional
 
-# Load .env file if present (before anything else reads env vars)
 try:
     from dotenv import load_dotenv
     load_dotenv()
-    print("Loaded environment variables from .env file",os.getenv('LLM_API_KEY'))
 except ImportError:
-    pass  # python-dotenv not installed; use env vars directly
+    pass
 
-from fastapi import FastAPI, Request, HTTPException
+from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
@@ -50,23 +39,16 @@ import reply_handler
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("vera-bot")
 
-app = FastAPI(title="Vera Bot", version="2.0.0")
+app = FastAPI(title="Vera Bot", version="2.1.0")
 START_TIME = time.time()
 
 # ---------------------------------------------------------------------------
 # IN-MEMORY STATE
 # ---------------------------------------------------------------------------
 
-# (scope, context_id) → {version: int, payload: dict}
 contexts: dict[tuple[str, str], dict] = {}
-
-# conversation_id → {turns: list, merchant_id, trigger_id, auto_reply_count, sent_bodies}
 conversations: dict[str, dict] = {}
-
-# suppression_key → True (already sent, don't re-send)
 suppressed_keys: set[str] = set()
-
-# suppressed_merchant_ids → True (merchant opted out)
 suppressed_merchants: set[str] = set()
 
 
@@ -127,38 +109,24 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
-def _is_suppressed(suppression_key: str) -> bool:
-    return suppression_key in suppressed_keys
-
-
-def _suppress(suppression_key: str):
-    if suppression_key:
-        suppressed_keys.add(suppression_key)
-
-
-def _is_merchant_suppressed(merchant_id: str) -> bool:
-    return merchant_id in suppressed_merchants
-
-
-def _suppress_merchant(merchant_id: str):
-    suppressed_merchants.add(merchant_id)
-
-
-def _get_sent_bodies(conversation_id: str) -> list[str]:
-    conv = conversations.get(conversation_id, {})
-    return conv.get("sent_bodies", [])
-
-
-def _record_sent(conversation_id: str, body: str, merchant_id: str = "", trigger_id: str = ""):
+def _record_sent(
+    conversation_id: str,
+    body: str,
+    merchant_id: str = "",
+    trigger_id: str = "",
+    customer_id: str | None = None,
+):
     if conversation_id not in conversations:
         conversations[conversation_id] = {
             "turns": [],
             "merchant_id": merchant_id,
+            "customer_id": customer_id,
             "trigger_id": trigger_id,
             "auto_reply_count": 0,
             "sent_bodies": [],
         }
     conversations[conversation_id]["sent_bodies"].append(body)
+    conversations[conversation_id]["turns"].append({"from": "vera", "body": body})
 
 
 def _record_reply(conversation_id: str, role: str, msg: str):
@@ -166,26 +134,12 @@ def _record_reply(conversation_id: str, role: str, msg: str):
         conversations[conversation_id] = {
             "turns": [],
             "merchant_id": "",
+            "customer_id": None,
             "trigger_id": "",
             "auto_reply_count": 0,
             "sent_bodies": [],
         }
     conversations[conversation_id]["turns"].append({"from": role, "body": msg})
-
-
-def _get_auto_reply_count(conversation_id: str) -> int:
-    return conversations.get(conversation_id, {}).get("auto_reply_count", 0)
-
-
-def _increment_auto_reply(conversation_id: str):
-    if conversation_id not in conversations:
-        conversations[conversation_id] = {"turns": [], "merchant_id": "", "trigger_id": "", "auto_reply_count": 0, "sent_bodies": []}
-    conversations[conversation_id]["auto_reply_count"] = conversations[conversation_id].get("auto_reply_count", 0) + 1
-
-
-def _reset_auto_reply(conversation_id: str):
-    if conversation_id in conversations:
-        conversations[conversation_id]["auto_reply_count"] = 0
 
 
 # ---------------------------------------------------------------------------
@@ -197,24 +151,27 @@ async def healthz():
     return {
         "status": "ok",
         "uptime_seconds": int(time.time() - START_TIME),
-        "contexts_loaded": _count_contexts()
+        "contexts_loaded": _count_contexts(),
     }
 
 
 @app.get("/v1/metadata")
 async def metadata():
+    provider = os.environ.get("LLM_PROVIDER", "gemini")
+    model = os.environ.get("LLM_MODEL") or composer.DEFAULT_MODELS.get(provider, "gemini-3-flash-preview")
+    groq_key, groq_models = composer._get_groq_fallback_config()
+    fb_label = f" + fallback groq/{groq_models[0]}" if groq_key and groq_models else ""
     return {
         "team_name": os.environ.get("TEAM_NAME", "Vera Pro Bot"),
-        "team_members": [os.environ.get("TEAM_MEMBER", "Devanshu Verma")],
-        "model": f"{os.environ.get('LLM_PROVIDER', 'gemini')}/{os.environ.get('LLM_MODEL', 'gemini-2.0-flash')}",
+        "team_members": [os.environ.get("TEAM_MEMBER", "Kumar Abhishek")],
+        "model": f"{provider}/{model}{fb_label}",
         "approach": (
-            "Trigger-routing composer: 16 trigger-specific prompt templates, "
-            "voice enforcement per category, compulsion-lever injection, "
-            "auto-reply detection, intent-transition handler, graceful exit. "
-            "All 4 contexts used for every message. Atomic context versioning."
+            "Trigger-routing composer across 25+ trigger kinds with pushed category voice "
+            "enforcement, strict anti-fabrication grounding, parallel tick execution, "
+            "Groq GPT-OSS automatic failover, auto-reply state machine, and instant intent handoff."
         ),
-        "contact_email": os.environ.get("CONTACT_EMAIL", "devanshu2006i@gmail.com"),
-        "version": "2.0.0",
+        "contact_email": os.environ.get("CONTACT_EMAIL", "abhishekkumar.ch2607@gmail.com"),
+        "version": "2.1.0",
         "submitted_at": _now_iso(),
     }
 
@@ -224,7 +181,7 @@ async def push_context(body: ContextBody):
     if body.scope not in ("category", "merchant", "customer", "trigger"):
         return JSONResponse(
             status_code=400,
-            content={"accepted": False, "reason": "invalid_scope", "details": f"Unknown scope: {body.scope}"}
+            content={"accepted": False, "reason": "invalid_scope", "details": f"Unknown scope: {body.scope}"},
         )
 
     key = (body.scope, body.context_id)
@@ -233,7 +190,7 @@ async def push_context(body: ContextBody):
     if existing and existing["version"] >= body.version:
         return JSONResponse(
             status_code=409,
-            content={"accepted": False, "reason": "stale_version", "current_version": existing["version"]}
+            content={"accepted": False, "reason": "stale_version", "current_version": existing["version"]},
         )
 
     contexts[key] = {"version": body.version, "payload": body.payload}
@@ -242,32 +199,12 @@ async def push_context(body: ContextBody):
     return {
         "accepted": True,
         "ack_id": f"ack_{body.context_id}_v{body.version}",
-        "stored_at": _now_iso()
+        "stored_at": _now_iso(),
     }
 
 
-@app.post("/v1/tick")
-async def tick(body: TickBody):
-    actions = []
-
-    for trg_id in body.available_triggers:
-        try:
-            action = _process_trigger(trg_id, body.now)
-            if action:
-                actions.append(action)
-        except Exception as e:
-            logger.error(f"Error processing trigger {trg_id}: {e}", exc_info=True)
-
-        # Cap at 20 actions per tick
-        if len(actions) >= 20:
-            break
-
-    logger.info(f"Tick at {body.now}: {len(body.available_triggers)} triggers, {len(actions)} actions")
-    return {"actions": actions}
-
-
-def _process_trigger(trg_id: str, now_str: str) -> dict | None:
-    """Process a single trigger and return an action dict or None."""
+def _prepare_trigger_job(trg_id: str) -> dict | None:
+    """Validate suppression & gather immutable context snapshots for parallel composition."""
     trigger = _get_context("trigger", trg_id)
     if not trigger:
         return None
@@ -275,113 +212,164 @@ def _process_trigger(trg_id: str, now_str: str) -> dict | None:
     merchant_id = trigger.get("merchant_id")
     customer_id = trigger.get("customer_id")
 
-    # Suppression checks
     suppression_key = trigger.get("suppression_key", "")
-    if suppression_key and _is_suppressed(suppression_key):
-        logger.debug(f"Trigger {trg_id} suppressed by key {suppression_key}")
+    if suppression_key and suppression_key in suppressed_keys:
+        return None
+    if merchant_id and merchant_id in suppressed_merchants:
         return None
 
-    if merchant_id and _is_merchant_suppressed(merchant_id):
-        logger.debug(f"Merchant {merchant_id} suppressed (opted out)")
-        return None
-
-    # Load context
     merchant, category = _resolve_merchant_and_category(merchant_id) if merchant_id else (None, None)
     if not merchant or not category:
         logger.warning(f"Missing merchant/category for trigger {trg_id}")
         return None
 
     customer = _get_context("customer", customer_id) if customer_id else None
-
-    # Compose message
     conv_id = f"conv_{merchant_id}_{trg_id}".replace(" ", "_")
-
-    # Don't re-initiate an already-active conversation
     if conv_id in conversations:
         return None
 
-    previous_bodies = _get_sent_bodies(conv_id)
-    result = composer.compose(category, merchant, trigger, customer, previous_bodies)
-
-    body_text = result.get("body", "")
-    if not body_text:
-        return None
-
-    # Check anti-repetition
-    if body_text in previous_bodies:
-        logger.warning(f"Anti-repetition: same body detected for {conv_id}")
-        return None
-
-    # Determine send_as
-    send_as = result.get("send_as", "vera")
-    if customer_id and send_as != "merchant_on_behalf":
-        send_as = "merchant_on_behalf"
-
-    # Build template params (required for first-touch)
-    name = composer._get_merchant_name(merchant)
-    template_params = [name, body_text[:120], ""]
-
-    action = {
-        "conversation_id": conv_id,
+    return {
+        "trg_id": trg_id,
+        "trigger": trigger,
         "merchant_id": merchant_id,
         "customer_id": customer_id,
-        "send_as": send_as,
-        "trigger_id": trg_id,
-        "template_name": f"vera_{trigger.get('kind', 'generic')}_v1",
-        "template_params": template_params,
-        "body": body_text,
-        "cta": result.get("cta", "open_ended"),
-        "suppression_key": result.get("suppression_key", suppression_key),
-        "rationale": result.get("rationale", ""),
+        "merchant": merchant,
+        "category": category,
+        "customer": customer,
+        "conv_id": conv_id,
+        "suppression_key": suppression_key,
+        "previous_bodies": list(conversations.get(conv_id, {}).get("sent_bodies", [])),
     }
 
-    # Record the send and suppress the key
-    _record_sent(conv_id, body_text, merchant_id, trg_id)
-    _suppress(suppression_key)
 
-    logger.info(f"Action composed: conv={conv_id} kind={trigger.get('kind')} send_as={send_as}")
-    return action
+def _compose_job(job: dict) -> dict | None:
+    result = composer.compose(
+        job["category"],
+        job["merchant"],
+        job["trigger"],
+        job["customer"],
+        job["previous_bodies"],
+    )
+    body_text = result.get("body", "")
+    if not body_text or body_text in job["previous_bodies"]:
+        return None
+
+    send_as = result.get("send_as", "vera")
+    if job["customer_id"] and send_as != "merchant_on_behalf":
+        send_as = "merchant_on_behalf"
+
+    name = composer._get_merchant_name(job["merchant"])
+    return {
+        "job": job,
+        "action": {
+            "conversation_id": job["conv_id"],
+            "merchant_id": job["merchant_id"],
+            "customer_id": job["customer_id"],
+            "send_as": send_as,
+            "trigger_id": job["trg_id"],
+            "template_name": f"vera_{job['trigger'].get('kind', 'generic')}_v1",
+            "template_params": [name, body_text[:120], ""],
+            "body": body_text,
+            "cta": result.get("cta", "open_ended"),
+            "suppression_key": result.get("suppression_key", job["suppression_key"]),
+            "rationale": result.get("rationale", ""),
+        },
+    }
+
+
+@app.post("/v1/tick")
+def tick(body: TickBody):
+    jobs: list[dict] = []
+    for trg_id in body.available_triggers:
+        job = _prepare_trigger_job(trg_id)
+        if job:
+            jobs.append(job)
+        if len(jobs) >= 20:
+            break
+
+    actions: list[dict] = []
+    if jobs:
+        max_workers = min(len(jobs), 6)
+        deadline = time.time() + 12.5
+        pool = ThreadPoolExecutor(max_workers=max_workers)
+        try:
+            futures = [(job, pool.submit(_compose_job, job)) for job in jobs]
+            for job, fut in futures:
+                remaining = max(0.1, deadline - time.time())
+                try:
+                    outcome = fut.result(timeout=remaining)
+                except Exception as e:
+                    logger.error(f"Trigger {job['trg_id']} failed/timed out ({e}); using context fallback")
+                    fb = composer._build_context_fallback(
+                        job["category"], job["merchant"], job["trigger"], job["customer"], str(e)
+                    )
+                    name = composer._get_merchant_name(job["merchant"])
+                    outcome = {
+                        "job": job,
+                        "action": {
+                            "conversation_id": job["conv_id"],
+                            "merchant_id": job["merchant_id"],
+                            "customer_id": job["customer_id"],
+                            "send_as": fb["send_as"],
+                            "trigger_id": job["trg_id"],
+                            "template_name": f"vera_{job['trigger'].get('kind', 'generic')}_v1",
+                            "template_params": [name, fb["body"][:120], ""],
+                            "body": fb["body"],
+                            "cta": fb["cta"],
+                            "suppression_key": fb["suppression_key"],
+                            "rationale": fb["rationale"],
+                        },
+                    }
+                if not outcome:
+                    continue
+                action = outcome["action"]
+                _record_sent(
+                    job["conv_id"],
+                    action["body"],
+                    job["merchant_id"],
+                    job["trg_id"],
+                    job["customer_id"],
+                )
+                if job["suppression_key"]:
+                    suppressed_keys.add(job["suppression_key"])
+                actions.append(action)
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+
+    logger.info(f"Tick at {body.now}: {len(body.available_triggers)} triggers, {len(actions)} actions")
+    return {"actions": actions}
 
 
 @app.post("/v1/reply")
-async def reply(body: ReplyBody):
+def reply(body: ReplyBody):
     conv_id = body.conversation_id
     merchant_id = body.merchant_id
     customer_id = body.customer_id
     msg = body.message
 
-    # Record the incoming reply
     _record_reply(conv_id, body.from_role, msg)
 
-    # Load contexts
-    merchant, category = _resolve_merchant_and_category(merchant_id) if merchant_id else (None, None)
+    conv = conversations.get(conv_id, {})
+    if not merchant_id:
+        merchant_id = conv.get("merchant_id") or None
+    if not customer_id:
+        customer_id = conv.get("customer_id")
 
+    merchant, category = _resolve_merchant_and_category(merchant_id) if merchant_id else (None, None)
     if not merchant or not category:
-        # Minimal fallback
         return {
             "action": "send",
-            "body": "Got it! Let me pull together the best next step for you. Reply YES to continue.",
-            "cta": "binary_yes_no",
-            "rationale": "Missing context; minimal response."
+            "body": "Got it! Reply YES to proceed or STOP to opt out.",
+            "cta": "binary_yes_stop",
+            "rationale": "Missing context; minimal response.",
         }
 
-    # Find the trigger from the conversation
-    conv = conversations.get(conv_id, {})
     trigger_id = conv.get("trigger_id", "")
-    trigger = _get_context("trigger", trigger_id) if trigger_id else {}
-    if not trigger:
-        # Try to find a trigger from context
-        trigger = {"kind": "unknown", "suppression_key": "", "payload": {}}
-
+    trigger = _get_context("trigger", trigger_id) if trigger_id else {"kind": "unknown", "suppression_key": "", "payload": {}}
     customer = _get_context("customer", customer_id) if customer_id else None
-
-    # Auto-reply count
-    auto_reply_count = _get_auto_reply_count(conv_id)
-
-    # Build conversation history for the handler
+    auto_reply_count = conv.get("auto_reply_count", 0)
     history = conv.get("turns", [])
 
-    # Delegate to reply handler
     result = reply_handler.handle_reply(
         conversation_id=conv_id,
         merchant_message=msg,
@@ -394,34 +382,28 @@ async def reply(body: ReplyBody):
         auto_reply_count=auto_reply_count,
     )
 
-    # Update auto-reply count
     if result.get("auto_reply_detected"):
-        _increment_auto_reply(conv_id)
+        conversations[conv_id]["auto_reply_count"] = auto_reply_count + 1
     elif not reply_handler.detect_auto_reply(msg):
-        _reset_auto_reply(conv_id)
+        conversations[conv_id]["auto_reply_count"] = 0
 
-    # Handle merchant opt-out
     if result.get("action") == "end" and merchant_id:
-        _suppress_merchant(merchant_id)
+        suppressed_merchants.add(merchant_id)
 
-    # Record bot's send
     if result.get("action") == "send" and result.get("body"):
-        _record_sent(conv_id, result["body"])
+        _record_sent(conv_id, result["body"], merchant_id or "", trigger_id, customer_id)
 
-    # Clean up result for API response
-    api_result = {
+    api_result: dict[str, Any] = {
         "action": result.get("action", "send"),
         "rationale": result.get("rationale", ""),
     }
-    if result.get("action") == "send":
+    if api_result["action"] == "send":
         api_result["body"] = result.get("body", "")
         api_result["cta"] = result.get("cta", "open_ended")
-    elif result.get("action") == "wait":
+    elif api_result["action"] == "wait":
         api_result["wait_seconds"] = result.get("wait_seconds", 3600)
-    elif result.get("action") == "end":
-        # Add a polite goodbye body if not already present
-        if result.get("body"):
-            api_result["body"] = result["body"]
+    elif api_result["action"] == "end" and result.get("body"):
+        api_result["body"] = result["body"]
 
     logger.info(f"Reply handled: conv={conv_id} turn={body.turn_number} action={api_result['action']}")
     return api_result
@@ -429,7 +411,6 @@ async def reply(body: ReplyBody):
 
 @app.post("/v1/teardown")
 async def teardown():
-    """Optional endpoint: wipe all state at end of test."""
     contexts.clear()
     conversations.clear()
     suppressed_keys.clear()
@@ -438,22 +419,11 @@ async def teardown():
     return {"status": "wiped"}
 
 
-# ---------------------------------------------------------------------------
-# ERROR HANDLERS
-# ---------------------------------------------------------------------------
-
 @app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception):
     logger.error(f"Unhandled error on {request.url}: {exc}", exc_info=True)
-    return JSONResponse(
-        status_code=500,
-        content={"error": str(exc), "path": str(request.url)}
-    )
+    return JSONResponse(status_code=500, content={"error": str(exc), "path": str(request.url)})
 
-
-# ---------------------------------------------------------------------------
-# MAIN
-# ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
     import uvicorn

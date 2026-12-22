@@ -8,9 +8,13 @@ services:
       - key: LLM_PROVIDER
         value: gemini
       - key: LLM_MODEL
-        value: gemini-2.0-flash
+        value: gemini-3-flash-preview
       - key: LLM_API_KEY
         sync: false   # You will set this manually in Render dashboard
+      - key: GROQ_API_KEY
+        sync: false   # Optional fallback key in Render dashboard
+      - key: GROQ_FALLBACK_MODEL
+        value: openai/gpt-oss-120b
       - key: TEAM_NAME
         value: Vera Pro Bot
       - key: PORT
